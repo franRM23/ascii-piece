@@ -35,6 +35,23 @@ DEFAULT_FRAMES_DIR = Path(__file__).resolve().parent / "frames_ascii"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
+def _get_live_terminal_size() -> Tuple[int, int]:
+    """
+    Obtiene el tamaño real en vivo de la ventana de terminal (cols, líneas).
+    Prioriza `os.get_terminal_size()` para leer la consola real de Windows sin depender
+    de variables de entorno `COLUMNS`/`LINES` obsoletas.
+    """
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            sz = os.get_terminal_size(stream.fileno())
+            if sz.columns > 0 and sz.lines > 0:
+                return sz.columns, sz.lines
+        except (OSError, ValueError, AttributeError):
+            continue
+    sz = shutil.get_terminal_size(fallback=(120, 40))
+    return sz.columns, sz.lines
+
+
 @lru_cache(maxsize=64)
 def _sample_indices(src_len: int, dst_len: int) -> Tuple[int, ...]:
     """Calcula índices de muestreo uniforme para reescalar filas o columnas ASCII."""
@@ -76,10 +93,15 @@ def _resize_ascii_frame(
         dst_w, dst_h = src_w, src_h
 
     if fit_terminal:
-        term_cols, term_lines = shutil.get_terminal_size(fallback=(120, 40))
+        term_cols, term_lines = _get_live_terminal_size()
         max_w = max(1, term_cols - 1)
         max_h = max(1, term_lines - 2)  # deja 1 línea para barra de estado
-        if dst_w > max_w or dst_h > max_h:
+        if target_width is None and scale is None:
+            # Escala tanto hacia abajo como hacia arriba para llenar siempre la terminal
+            factor = min(max_w / dst_w, max_h / dst_h)
+            dst_w = max(1, int(dst_w * factor))
+            dst_h = max(1, int(dst_h * factor))
+        elif dst_w > max_w or dst_h > max_h:
             factor = min(max_w / dst_w, max_h / dst_h)
             dst_w = max(1, int(dst_w * factor))
             dst_h = max(1, int(dst_h * factor))
@@ -411,7 +433,7 @@ def _compute_terminal_width(
     fit_height: bool = True,
 ) -> int:
     """Calcula el ancho en caracteres óptimo para encajar en la terminal actual."""
-    term_cols, term_lines = shutil.get_terminal_size(fallback=(120, 40))
+    term_cols, term_lines = _get_live_terminal_size()
     max_w = max(1, term_cols - 1)
 
     if fit_height and img_h > 0 and img_w > 0:
@@ -765,6 +787,7 @@ def convert_image(
     width: Optional[int] = None,
     pixels_per_char: Optional[float] = None,
     fit_height: bool = True,
+    live: bool = True,
     verbose: bool = False,
     preprocess: bool = True,
     edge_mode: str = "blend",
@@ -775,13 +798,29 @@ def convert_image(
     blur_ksize: int = 3,
     edge_strength: float = 0.75,
 ) -> str:
-    """Convierte un archivo de imagen a ASCII y lo muestra o guarda en disco."""
+    """
+    Convierte un archivo de imagen a ASCII.
+    Si se muestra en una terminal interactiva (sin `-o`) y `live=True`, permanece activo
+    reescalando y rerenderizando la imagen en tiempo real cada vez que redimensionas la terminal.
+    """
     if verbose:
         sys.stderr.write(f"Cargando imagen: {input_path}\n")
         sys.stderr.flush()
 
     converter = Image2ASCII(file=str(input_path), config=config)
-    if converter.image is not None:
+    if converter.image is None:
+        return ""
+
+    # Modo archivo o salida única (no interactiva / `--once`)
+    interactive_live = (
+        live
+        and output_path is None
+        and width is None
+        and pixels_per_char is None
+        and sys.stdout.isatty()
+    )
+
+    if not interactive_live:
         config.width = _resolve_target_width(
             converter.image.width,
             converter.image.height,
@@ -791,35 +830,140 @@ def convert_image(
             to_file=output_path is not None,
             fit_height=fit_height,
         )
-
-    ascii_art = fast_render(
-        converter,
-        verbose=verbose,
-        preprocess=preprocess,
-        edge_mode=edge_mode,
-        edge_sensitivity=edge_sensitivity,
-        edge_low=edge_low,
-        edge_high=edge_high,
-        clahe_clip=clahe_clip,
-        blur_ksize=blur_ksize,
-        edge_strength=edge_strength,
-    )
-
-    if output_path is not None:
-        if output_path.suffix.lower() in {".html", ".htm"}:
-            html_content = (
-                "<!DOCTYPE html>\n<html lang=\"es\">\n<head>\n<meta charset=\"utf-8\">\n"
-                "<style>body{background:#111;color:#eee;font-family:monospace;line-height:1.0;}</style>\n"
-                "</head>\n<body>\n"
-                f"{ascii_art}\n"
-                "</body>\n</html>\n"
-            )
-            output_path.write_text(html_content, encoding="utf-8")
+        ascii_art = fast_render(
+            converter,
+            verbose=verbose,
+            preprocess=preprocess,
+            edge_mode=edge_mode,
+            edge_sensitivity=edge_sensitivity,
+            edge_low=edge_low,
+            edge_high=edge_high,
+            clahe_clip=clahe_clip,
+            blur_ksize=blur_ksize,
+            edge_strength=edge_strength,
+        )
+        if output_path is not None:
+            if output_path.suffix.lower() in {".html", ".htm"}:
+                html_content = (
+                    "<!DOCTYPE html>\n<html lang=\"es\">\n<head>\n<meta charset=\"utf-8\">\n"
+                    "<style>body{background:#111;color:#eee;font-family:monospace;line-height:1.0;}</style>\n"
+                    "</head>\n<body>\n"
+                    f"{ascii_art}\n"
+                    "</body>\n</html>\n"
+                )
+                output_path.write_text(html_content, encoding="utf-8")
+            else:
+                output_path.write_text(ascii_art, encoding="utf-8")
+            print(f"ASCII guardado en: {output_path}")
         else:
-            output_path.write_text(ascii_art, encoding="utf-8")
-        print(f"ASCII guardado en: {output_path}")
-    else:
-        print(ascii_art)
+            print(ascii_art)
+        return ascii_art
+
+    # Modo reescalado en vivo adaptado a la terminal
+    orig_image = converter.image
+    cur_sens = edge_sensitivity
+    cur_mode = edge_mode
+    modes = ("blend", "only", "off")
+    cached_prep: Optional[Image.Image] = None
+    last_prep_key = None
+    last_term_size: Optional[Tuple[int, int]] = None
+    ascii_art = ""
+
+    def _get_prepared() -> Image.Image:
+        nonlocal cached_prep, last_prep_key
+        prep_key = (cur_mode, round(cur_sens, 2), config.negative)
+        if cached_prep is not None and prep_key == last_prep_key:
+            return cached_prep
+        img = orig_image
+        if config.contrast != 1.0 or config.brightness != 1.0 or config.color_balance != 1.0:
+            img = converter.do_enhance(img)
+        if preprocess:
+            img = preprocess_image(
+                img,
+                edge_mode=cur_mode,
+                edge_sensitivity=cur_sens,
+                edge_low=edge_low,
+                edge_high=edge_high,
+                clahe_clip=clahe_clip,
+                blur_ksize=blur_ksize,
+                edge_strength=edge_strength,
+                negative=config.negative,
+            )
+        elif config.negative:
+            img = converter.do_negative(img)
+        if config.crop:
+            img = _fast_crop_if_needed(img, config)
+        cached_prep = img
+        last_prep_key = prep_key
+        return img
+
+    try:
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+        needs_redraw = True
+
+        while True:
+            cur_term = _get_live_terminal_size()
+            if cur_term != last_term_size:
+                last_term_size = cur_term
+                needs_redraw = True
+
+            key = _poll_key()
+            while key is not None:
+                if key in ("q", "Q", "\x1b"):
+                    return ascii_art
+                elif key in ("+", "=", "]"):
+                    cur_sens = min(1.0, round(cur_sens + 0.05, 2))
+                    needs_redraw = True
+                elif key in ("-", "_", "["):
+                    cur_sens = max(0.0, round(cur_sens - 0.05, 2))
+                    needs_redraw = True
+                elif key in ("m", "M"):
+                    cur_mode = modes[(modes.index(cur_mode) + 1) % len(modes)]
+                    needs_redraw = True
+                key = _poll_key()
+
+            if needs_redraw:
+                prep_img = _get_prepared()
+                # Deja 2 líneas libres (1 barra de estado + 1 margen) para evitar scroll
+                term_cols, term_lines = cur_term
+                max_w = max(1, term_cols - 1)
+                max_h = max(1, term_lines - 2)
+                if fit_height and prep_img.height > 0:
+                    max_w_h = int(max_h * config.ratio * (prep_img.width / prep_img.height))
+                    target_w = max(1, min(max_w, max_w_h))
+                else:
+                    target_w = max_w
+
+                config.width = target_w
+                converter.image = prep_img
+                converter.reset()
+                # Ya está preprocesada y con negative aplicado -> preprocess=False y negative temporal False
+                saved_neg = config.negative
+                config.negative = False
+                try:
+                    ascii_art = fast_render(converter, verbose=False, preprocess=False)
+                finally:
+                    config.negative = saved_neg
+
+                out_lines = ascii_art.splitlines()
+                out_h = len(out_lines)
+                status = (
+                    f"\x1b[0m\n"
+                    f"{target_w}x{out_h} (terminal {term_cols}x{term_lines}) | "
+                    f"bordes={cur_mode} sens={cur_sens:.2f} | "
+                    f"[+/-] sens  [m] modo  [q/Esc] salir\x1b[K"
+                )
+                sys.stdout.write("\x1b[2J\x1b[H" + ascii_art + status)
+                sys.stdout.flush()
+                needs_redraw = False
+
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[0m\x1b[?25h\n")
+        sys.stdout.flush()
 
     return ascii_art
 
@@ -971,7 +1115,7 @@ def convert_video(
                     sys.stderr.write(f"\rProcesando fotograma {processed}{limit_txt}...")
                     sys.stderr.flush()
             else:
-                cur_term_size = shutil.get_terminal_size(fallback=(120, 40))
+                cur_term_size = _get_live_terminal_size()
                 clear_seq = "\x1b[H\x1b[2J" if (processed == 1 or cur_term_size != last_term_size) else "\x1b[H"
                 last_term_size = cur_term_size
                 sys.stdout.write(clear_seq + ascii_frame + "\x1b[0m")
@@ -1100,6 +1244,12 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Ajusta también al alto visible de la terminal para evitar scroll (activado por defecto; usa --no-fit-height para ocupar todo el ancho).",
+    )
+    parser.add_argument(
+        "--live",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mantiene la imagen abierta y la reescala en vivo al cambiar el tamaño de la terminal (usa --no-live para imprimir una sola vez y salir).",
     )
     parser.add_argument(
         "-q", "--quality",
@@ -1282,6 +1432,7 @@ def main() -> int:
             width=args.width,
             pixels_per_char=args.pixels_per_char,
             fit_height=args.fit_height,
+            live=args.live,
             verbose=args.verbose,
             preprocess=args.preprocess,
             edge_mode=args.edge_mode,
