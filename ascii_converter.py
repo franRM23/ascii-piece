@@ -86,25 +86,28 @@ def _resize_ascii_frame(
     if target_width is not None and target_width > 0:
         dst_w = max(1, target_width)
         dst_h = max(1, round(src_h * (dst_w / src_w)))
+        if fit_terminal:
+            term_cols, term_lines = _get_live_terminal_size()
+            max_w = max(1, term_cols - 1)
+            max_h = max(1, term_lines - 2)
+            if dst_w > max_w or dst_h > max_h:
+                factor = min(max_w / dst_w, max_h / dst_h)
+                dst_w = max(1, int(dst_w * factor))
+                dst_h = max(1, int(dst_h * factor))
+    elif fit_terminal:
+        term_cols, term_lines = _get_live_terminal_size()
+        max_w = max(1, term_cols - 1)
+        max_h = max(1, term_lines - 2)  # deja 1 línea para barra de estado
+        # Ajusta primero al tamaño de la terminal y luego aplica `scale` (ej. 0.5 = mitad de resolución)
+        res_scale = float(scale) if (scale is not None and scale > 0) else 1.0
+        factor = min(max_w / src_w, max_h / src_h) * min(res_scale, 1.0)
+        dst_w = max(1, int(src_w * factor))
+        dst_h = max(1, int(src_h * factor))
     elif scale is not None and scale > 0:
         dst_w = max(1, round(src_w * scale))
         dst_h = max(1, round(src_h * scale))
     else:
         dst_w, dst_h = src_w, src_h
-
-    if fit_terminal:
-        term_cols, term_lines = _get_live_terminal_size()
-        max_w = max(1, term_cols - 1)
-        max_h = max(1, term_lines - 2)  # deja 1 línea para barra de estado
-        if target_width is None and scale is None:
-            # Escala tanto hacia abajo como hacia arriba para llenar siempre la terminal
-            factor = min(max_w / dst_w, max_h / dst_h)
-            dst_w = max(1, int(dst_w * factor))
-            dst_h = max(1, int(dst_h * factor))
-        elif dst_w > max_w or dst_h > max_h:
-            factor = min(max_w / dst_w, max_h / dst_h)
-            dst_w = max(1, int(dst_w * factor))
-            dst_h = max(1, int(dst_h * factor))
 
     if dst_w == src_w and dst_h == src_h:
         return frame_text, src_w, src_h
@@ -208,6 +211,8 @@ def play_ascii_frames(
     total_frames = len(frame_paths)
     base_fps = target_fps if (target_fps is not None and target_fps > 0) else meta_fps
     cur_speed = max(0.05, float(speed))
+    cur_scale = float(scale) if (scale is not None and scale > 0) else 1.0
+    cur_width = width
     paused = False
 
     # Cola de precarga en segundo plano (64 fotogramas por delante) -> arranque instantáneo
@@ -263,6 +268,15 @@ def play_ascii_frames(
                     cur_speed = max(0.05, cur_speed * 0.8)
                 elif key == "0":
                     cur_speed = 1.0
+                elif key in (",", "<", "z", "Z"):
+                    cur_width = None
+                    cur_scale = max(0.1, round(cur_scale - 0.1, 2))
+                elif key in (".", ">", "x", "X"):
+                    cur_width = None
+                    cur_scale = min(1.0, round(cur_scale + 0.1, 2))
+                elif key in ("r", "R"):
+                    cur_width = None
+                    cur_scale = 1.0
                 key = _poll_key()
 
             if paused:
@@ -276,8 +290,8 @@ def play_ascii_frames(
             frame_num, raw_text = item
             rendered, out_w, out_h = _resize_ascii_frame(
                 raw_text,
-                target_width=width,
-                scale=scale,
+                target_width=cur_width,
+                scale=cur_scale,
                 fit_terminal=fit_terminal,
             )
 
@@ -291,7 +305,7 @@ def play_ascii_frames(
             status = (
                 f"\x1b[0m\n"
                 f"Frame {frame_num}/{total_frames} | {eff_fps:.1f} FPS ({cur_speed:.2f}x) | "
-                f"{out_w}x{out_h} | [+/-] vel  [0] 1x  [Espacio] pausa  [q] salir\x1b[K"
+                f"{out_w}x{out_h} ({int(cur_scale * 100)}%) | [+/-] vel  [z/x] res  [Espacio] pausa  [q] salir\x1b[K"
             )
             sys.stdout.write(prefix + rendered + status)
             sys.stdout.flush()
@@ -454,16 +468,21 @@ def _resolve_target_width(
     ratio: float,
     to_file: bool,
     fit_height: bool,
+    scale: Optional[float] = None,
 ) -> int:
     """Determina el ancho en caracteres según las opciones del usuario o el tamaño de la terminal."""
     if width is not None:
-        return max(1, width)
-    if pixels_per_char is not None:
-        return max(1, round(img_w / max(0.1, pixels_per_char)))
-    if not to_file:
-        return _compute_terminal_width(img_w, img_h, ratio, fit_height=fit_height)
-    # Para archivo sin -w ni -p: alta resolución controlada (hasta 240 cols o ancho original)
-    return max(1, min(img_w, 240))
+        base_w = max(1, width)
+    elif pixels_per_char is not None:
+        base_w = max(1, round(img_w / max(0.1, pixels_per_char)))
+    elif not to_file:
+        base_w = _compute_terminal_width(img_w, img_h, ratio, fit_height=fit_height)
+    else:
+        base_w = max(1, min(img_w, 240))
+
+    if scale is not None and scale > 0:
+        return max(1, round(base_w * scale))
+    return base_w
 
 
 def _fast_crop_if_needed(image: Image.Image, config: Config) -> Image.Image:
@@ -786,6 +805,7 @@ def convert_image(
     *,
     width: Optional[int] = None,
     pixels_per_char: Optional[float] = None,
+    scale: Optional[float] = None,
     fit_height: bool = True,
     live: bool = True,
     verbose: bool = False,
@@ -829,6 +849,7 @@ def convert_image(
             ratio=config.ratio,
             to_file=output_path is not None,
             fit_height=fit_height,
+            scale=scale,
         )
         ascii_art = fast_render(
             converter,
@@ -863,6 +884,7 @@ def convert_image(
     orig_image = converter.image
     cur_sens = edge_sensitivity
     cur_mode = edge_mode
+    cur_scale = float(scale) if (scale is not None and scale > 0) else 1.0
     modes = ("blend", "only", "off")
     cached_prep: Optional[Image.Image] = None
     last_prep_key = None
@@ -921,6 +943,15 @@ def convert_image(
                 elif key in ("m", "M"):
                     cur_mode = modes[(modes.index(cur_mode) + 1) % len(modes)]
                     needs_redraw = True
+                elif key in (",", "<", "z", "Z"):
+                    cur_scale = max(0.1, round(cur_scale - 0.1, 2))
+                    needs_redraw = True
+                elif key in (".", ">", "x", "X"):
+                    cur_scale = min(1.0, round(cur_scale + 0.1, 2))
+                    needs_redraw = True
+                elif key in ("r", "R"):
+                    cur_scale = 1.0
+                    needs_redraw = True
                 key = _poll_key()
 
             if needs_redraw:
@@ -934,6 +965,8 @@ def convert_image(
                     target_w = max(1, min(max_w, max_w_h))
                 else:
                     target_w = max_w
+
+                target_w = max(1, round(target_w * cur_scale))
 
                 config.width = target_w
                 converter.image = prep_img
@@ -950,9 +983,9 @@ def convert_image(
                 out_h = len(out_lines)
                 status = (
                     f"\x1b[0m\n"
-                    f"{target_w}x{out_h} (terminal {term_cols}x{term_lines}) | "
+                    f"{target_w}x{out_h} ({int(cur_scale * 100)}%) | "
                     f"bordes={cur_mode} sens={cur_sens:.2f} | "
-                    f"[+/-] sens  [m] modo  [q/Esc] salir\x1b[K"
+                    f"[z/x] res  [+/-] sens  [m] modo  [q/Esc] salir\x1b[K"
                 )
                 sys.stdout.write("\x1b[2J\x1b[H" + ascii_art + status)
                 sys.stdout.flush()
@@ -974,6 +1007,7 @@ def convert_video(
     *,
     width: Optional[int] = None,
     pixels_per_char: Optional[float] = None,
+    scale: Optional[float] = None,
     fit_height: bool = True,
     target_fps: Optional[float] = None,
     max_frames: Optional[int] = None,
@@ -1063,6 +1097,7 @@ def convert_video(
                 ratio=config.ratio,
                 to_file=False,
                 fit_height=fit_height,
+                scale=scale,
             )
             config.width = target_w
             final_width = target_w
@@ -1431,6 +1466,7 @@ def main() -> int:
             output_path=args.output,
             width=args.width,
             pixels_per_char=args.pixels_per_char,
+            scale=args.scale,
             fit_height=args.fit_height,
             live=args.live,
             verbose=args.verbose,
@@ -1449,6 +1485,7 @@ def main() -> int:
             config,
             width=args.width,
             pixels_per_char=args.pixels_per_char,
+            scale=args.scale,
             fit_height=args.fit_height,
             target_fps=args.fps,
             max_frames=args.max_frames,
