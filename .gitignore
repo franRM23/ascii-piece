@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+frames_ascii/
+mis_frames/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+_test_*
