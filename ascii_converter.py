@@ -1388,9 +1388,211 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-frames", type=int, default=None, help="Número máximo de fotogramas a procesar en vídeo.")
     parser.add_argument("--loop", action="store_true", help="Reproduce los fotogramas/vídeo en bucle en la terminal.")
+    parser.add_argument("--menu", action="store_true", help="Abre el menú interactivo con selector de archivos de Windows.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Muestra el progreso y tiempo de generación.")
 
     return parser.parse_args()
+
+
+def _pick_file_dialog(title: str = "Selecciona una imagen o vídeo") -> Optional[Path]:
+    """Abre el selector nativo de archivos de Windows."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title=title,
+            initialdir=str(Path(__file__).resolve().parent),
+            filetypes=[
+                ("Imágenes y Vídeos", "*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tiff *.mp4 *.avi *.mov *.mkv *.webm"),
+                ("Imágenes", "*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tiff"),
+                ("Vídeos", "*.mp4 *.avi *.mov *.mkv *.webm *.flv *.wmv *.m4v"),
+                ("Todos los archivos", "*.*"),
+            ],
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        raw = input("Ruta del archivo (Enter para cancelar): ").strip().strip('"')
+        return Path(raw) if raw else None
+
+
+def _pick_folder_dialog(title: str = "Selecciona la carpeta de fotogramas ASCII") -> Optional[Path]:
+    """Abre el selector nativo de carpetas de Windows."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askdirectory(
+            title=title,
+            initialdir=str(Path(__file__).resolve().parent),
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        raw = input("Ruta de la carpeta (Enter para cancelar): ").strip().strip('"')
+        return Path(raw) if raw else None
+
+
+def _find_frame_dirs() -> list[Path]:
+    """Detecta carpetas del repositorio que contengan fotogramas ASCII."""
+    repo_dir = Path(__file__).resolve().parent
+    found = []
+    for p in sorted(repo_dir.iterdir()):
+        if p.is_dir() and not p.name.startswith("."):
+            if (p / "metadata.json").is_file() or (p / "frame_00001.txt").is_file():
+                found.append(p)
+    return found
+
+
+def run_interactive_menu() -> int:
+    """Menú interactivo para usar el conversor sin comandos de terminal."""
+    settings = {
+        "edge_mode": "blend",
+        "edge_sensitivity": 0.5,
+        "scale": 1.0,
+        "speed": 1.0,
+        "color": False,
+        "negative": True,
+        "loop": True,
+    }
+
+    while True:
+        os.system("cls" if os.name == "nt" else "clear")
+        print("==================================================")
+        print("             ASCII PIECE - LAUNCHER               ")
+        print("==================================================")
+        print(
+            f" Ajustes: bordes={settings['edge_mode']} | sens={settings['edge_sensitivity']:.2f} | "
+            f"res={int(settings['scale'] * 100)}% | vel={settings['speed']:.2f}x | "
+            f"color={'sí' if settings['color'] else 'no'}"
+        )
+        print("--------------------------------------------------")
+        print("  [1] Abrir imagen o vídeo (.png, .jpg, .mp4...)")
+        print("  [2] Reproducir fotogramas guardados")
+        print("  [3] Cambiar ajustes (bordes, resolución, velocidad)")
+        print("  [0] Salir")
+        print("==================================================")
+
+        choice = input("\nElige una opción: ").strip()
+
+        if choice == "0":
+            return 0
+
+        if choice == "1":
+            media_path = _pick_file_dialog()
+            if media_path is None or not media_path.is_file():
+                continue
+            try:
+                media_type = detect_media_type(media_path, None)
+            except ValueError as exc:
+                print(f"\nError: {exc}")
+                input("Pulsa Enter para continuar...")
+                continue
+
+            config = build_config(
+                width=80,
+                quality=5 if media_type == "image" else 3,
+                color=settings["color"],
+                negative=settings["negative"],
+            )
+
+            if media_type == "image":
+                convert_image(
+                    media_path,
+                    config,
+                    scale=settings["scale"],
+                    fit_height=True,
+                    live=True,
+                    preprocess=True,
+                    edge_mode=settings["edge_mode"],
+                    edge_sensitivity=settings["edge_sensitivity"],
+                )
+            else:
+                out_dir = DEFAULT_FRAMES_DIR
+                print(f"\nConvirtiendo '{media_path.name}' a fotogramas ASCII en '{out_dir.name}'...")
+                convert_video(
+                    media_path,
+                    config,
+                    scale=settings["scale"],
+                    fit_height=True,
+                    frames_dir=out_dir,
+                    play_after=True,
+                    loop=settings["loop"],
+                    preprocess=True,
+                    edge_mode=settings["edge_mode"],
+                    edge_sensitivity=settings["edge_sensitivity"],
+                )
+
+        elif choice == "2":
+            dirs = _find_frame_dirs()
+            target_dir: Optional[Path] = None
+            if dirs:
+                print("\nCarpetas de fotogramas encontradas:")
+                for i, d in enumerate(dirs, start=1):
+                    print(f"  [{i}] {d.name}")
+                print("  [E] Elegir otra carpeta con el explorador")
+                sel = input("Selecciona (Enter = 1): ").strip().lower()
+                if sel == "":
+                    target_dir = dirs[0]
+                elif sel == "e":
+                    target_dir = _pick_folder_dialog()
+                elif sel.isdigit() and 1 <= int(sel) <= len(dirs):
+                    target_dir = dirs[int(sel) - 1]
+            else:
+                target_dir = _pick_folder_dialog()
+
+            if target_dir is not None:
+                try:
+                    play_ascii_frames(
+                        target_dir,
+                        speed=settings["speed"],
+                        scale=settings["scale"],
+                        fit_terminal=True,
+                        loop=settings["loop"],
+                    )
+                except FileNotFoundError as exc:
+                    print(f"\nError: {exc}")
+                    input("Pulsa Enter para continuar...")
+
+        elif choice == "3":
+            print("\nDeja vacío y pulsa Enter para mantener el valor actual:")
+            m = input(f"  Modo de bordes [blend/only/off] ({settings['edge_mode']}): ").strip().lower()
+            if m in ("blend", "only", "off"):
+                settings["edge_mode"] = m
+
+            s = input(f"  Sensibilidad bordes [0.0 - 1.0] ({settings['edge_sensitivity']}): ").strip()
+            if s:
+                try:
+                    settings["edge_sensitivity"] = max(0.0, min(1.0, float(s)))
+                except ValueError:
+                    pass
+
+            sc = input(f"  Escala de resolución [0.1 - 1.0] ({settings['scale']}): ").strip()
+            if sc:
+                try:
+                    settings["scale"] = max(0.1, min(1.0, float(sc)))
+                except ValueError:
+                    pass
+
+            sp = input(f"  Velocidad reproducción [ej. 0.5, 1.0, 2.0] ({settings['speed']}): ").strip()
+            if sp:
+                try:
+                    settings["speed"] = max(0.05, min(16.0, float(sp)))
+                except ValueError:
+                    pass
+
+            col = input(f"  Color ANSI [s/n] ({'s' if settings['color'] else 'n'}): ").strip().lower()
+            if col in ("s", "si", "sí", "y"):
+                settings["color"] = True
+            elif col in ("n", "no"):
+                settings["color"] = False
 
 
 def main() -> int:
@@ -1400,6 +1602,9 @@ def main() -> int:
         os.system("")
 
     args = parse_args()
+
+    if args.menu:
+        return run_interactive_menu()
 
     # Modo reproducción de fotogramas previamente guardados
     if args.play is not None:
